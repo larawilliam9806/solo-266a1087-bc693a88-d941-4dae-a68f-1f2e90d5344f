@@ -6,7 +6,12 @@ from sqlalchemy import func, select, text
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
-from app.config import UNIQUE_INDEX_NAME
+from app.config import (
+    UNIQUE_INDEX_LOCK_TIMEOUT,
+    UNIQUE_INDEX_NAME,
+    UNIQUE_INDEX_STATEMENT_TIMEOUT,
+)
+from app.database import ddl_engine_for
 from app.exceptions import (
     DeviceNotFoundError,
     DeviceRemovedError,
@@ -300,14 +305,24 @@ def enable_unique_constraint(session: Session) -> dict:
     # CONCURRENTLY 会等待所有在跑事务结束，先结束本请求会话的只读事务
     session.rollback()
 
-    # CONCURRENTLY 不能在事务块内执行，使用独立的 autocommit 连接
-    connection = session.bind.connect()
-    raw_conn = connection.connection.dbapi_connection
-    raw_conn.autocommit = True
+    # CONCURRENTLY 不能在事务块内执行。使用专用 DDL 引擎：
+    #   * 该引擎为 NullPool + AUTOCOMMIT，物理连接用完即断开、绝不回到普通连接池；
+    #   * 建索引期间的 autocommit 与 lock_timeout/statement_timeout 只作用于这条
+    #     一次性连接，不会污染普通请求借到的连接。
+    # 因此无论成功、失败还是超时，后续普通请求仍使用原有事务模式与超时设置。
+    ddl_engine, dispose_engine = ddl_engine_for(session.bind)
+    connection = ddl_engine.connect()
     try:
-        # 兜底：避免长事务导致 CONCURRENTLY 无限等待；失败后可重试
-        connection.execute(text("SET lock_timeout = '5s'"))
-        connection.execute(text("SET statement_timeout = '60s'"))
+        # 沿用原有超时：仅设在这条专用会话上，避免长事务导致 CONCURRENTLY
+        # 无限等待；失败后可重试。普通请求的连接不受影响。
+        connection.execute(
+            text("SELECT set_config('lock_timeout', :v, false)"),
+            {"v": UNIQUE_INDEX_LOCK_TIMEOUT},
+        )
+        connection.execute(
+            text("SELECT set_config('statement_timeout', :v, false)"),
+            {"v": UNIQUE_INDEX_STATEMENT_TIMEOUT},
+        )
         # 清理上一次失败遗留的 invalid 索引（IF EXISTS 保证可重试）
         connection.execute(
             text(f"DROP INDEX IF EXISTS {UNIQUE_INDEX_NAME}")
@@ -322,13 +337,22 @@ def enable_unique_constraint(session: Session) -> dict:
             )
         )
     except Exception as exc:  # 建索引失败（例如启用期间产生了新重号）
-        connection.close()
         raise UniqueIndexBuildError(
             f"唯一索引创建失败，可在清理重号后重试：{exc}"
         ) from exc
     finally:
-        if not connection.closed:
+        # 防御性复位会话级设置；连接随后被 NullPool 丢弃。
+        # 用独立 try 包裹，确保即使连接已因错误断开也不掩盖原始异常。
+        try:
+            if not connection.closed:
+                connection.execute(text("RESET lock_timeout"))
+                connection.execute(text("RESET statement_timeout"))
+        except Exception:  # noqa: BLE001 - 复位失败不影响建索引结果
+            pass
+        finally:
             connection.close()
+            if dispose_engine:
+                ddl_engine.dispose()
 
     new_status = get_unique_index_status(session)
     if not (new_status["exists"] and new_status["is_valid"]):

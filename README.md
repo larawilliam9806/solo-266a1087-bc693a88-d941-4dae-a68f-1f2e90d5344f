@@ -125,8 +125,13 @@ ON devices (serial_norm) WHERE status = 'active';
 - `CONCURRENTLY` 不阻塞启用期间的正常登记；
 - 启用前先查重，仍有重号直接 `409 duplicates_remaining`，不会留下无效索引；
 - 建索引失败会遗留 `invalid` 索引，接口每次先 `DROP INDEX IF EXISTS` 再重建，
-  因此**失败后可反复重试**；连接设置了 `lock_timeout=5s`、`statement_timeout=60s`
-  避免被长事务无限挂起；
+  因此**失败后可反复重试**；建索引连接设置了 `lock_timeout=5s`、
+  `statement_timeout=60s` 避免被长事务无限挂起（可用环境变量
+  `UNIQUE_INDEX_LOCK_TIMEOUT` / `UNIQUE_INDEX_STATEMENT_TIMEOUT` 覆盖）；
+- 建索引使用**独立的 NullPool + AUTOCOMMIT 引擎**，物理连接用后即断开、
+  不会回到普通请求的连接池。因此无论建索引成功、失败还是超时，普通请求
+  始终使用原有的事务模式（显式事务、回滚可撤销写入）与原有超时设置；
+  作为兜底，普通连接池在每次借出连接时也会强制关闭自动提交；
 - 启用后应用层咨询锁查重仍然生效，数据库索引作为最后兜底，重号不可能落库。
 
 ## 五、本地开发与测试
@@ -144,7 +149,10 @@ python scripts/stress_concurrency.py    # 并发交错压测
 
 测试覆盖：序列号校验、忽略大小写冲突、12 线程并发登记仅 1 笔成功、
 归并迁移与回滚、已移除设备 410、归并/检修并发两种时序、
-唯一索引启用/拦截/失败重试与幂等。
+唯一索引启用/拦截/失败重试与幂等；
+`tests/test_connection_reuse.py` 另验证建索引成功/失败/超时三条路径都不污染
+普通请求借到的连接（事务模式与超时不变、回滚后不留本次写入），
+以及库级约束生效前忽略大小写的同号并发登记仍只成功一笔。
 
 ## 六、目录结构
 

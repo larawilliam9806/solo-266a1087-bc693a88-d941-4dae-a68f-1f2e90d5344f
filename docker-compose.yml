@@ -22,6 +22,9 @@ services:
         condition: service_healthy
     environment:
       DATABASE_URL: postgresql+psycopg://app:app@db:5432/snm
+      # 建唯一索引专用连接的会话级超时（普通请求不受影响）
+      UNIQUE_INDEX_LOCK_TIMEOUT: 5s
+      UNIQUE_INDEX_STATEMENT_TIMEOUT: 60s
     ports:
       - "8000:8000"
 
